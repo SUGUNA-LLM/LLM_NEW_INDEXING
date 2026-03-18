@@ -1,5 +1,5 @@
 """
-Admin routes (FastAPI) - CSV ingestion only
+Admin routes (FastAPI) - Management and diagnostic utilities.
 """
 
 from fastapi import APIRouter, HTTPException, Depends
@@ -7,9 +7,10 @@ from pydantic import BaseModel
 from typing import List
 from sqlalchemy.orm import Session
 from sqlalchemy import func
+import os
 
 from app.db.database import get_db
-from app.db.models import DocumentChunk
+from app.db.models import DocsChunk
 from app.services.indexing_service import indexing_service
 from app.core.logging import logger
 
@@ -20,10 +21,8 @@ class CSVIngestRequest(BaseModel):
     csv_paths: List[str]
 
 
-import os
-
 @router.post("/ingest-csv")
-def ingest_csv(req: CSVIngestRequest, db: Session = Depends(get_db)):
+def ingest_csv(req: CSVIngestRequest):
     """
     Ingest CSV files into PostgreSQL (pgvector)
     """
@@ -39,9 +38,9 @@ def ingest_csv(req: CSVIngestRequest, db: Session = Depends(get_db)):
     results = []
     try:
         for csv_path in req.csv_paths:
+            # db is no longer passed to indexing_service methods
             result = indexing_service.ingest_cleaned_csv(
-                csv_file_path=csv_path,
-                db=db
+                csv_file_path=csv_path
             )
             results.append(result)
     except Exception as e:
@@ -51,38 +50,27 @@ def ingest_csv(req: CSVIngestRequest, db: Session = Depends(get_db)):
     if not results:
         raise HTTPException(status_code=400, detail="No content extracted from CSV files")
 
-    # Get sources from database
-    sources = db.query(
-        func.distinct(DocumentChunk.source_name).label('source_name')
-    ).filter(
-        DocumentChunk.source_name.isnot(None)
-    ).all()
-    source_list = [s.source_name for s in sources if s.source_name]
-
-    total_rows = sum(r["rows"] for r in results)
-    
     return {
         "status": "success",
         "csv_count": len(req.csv_paths),
-        "total_rows_inserted": total_rows,
-        "files": results,
-        "sources": source_list
+        "total_rows_inserted": sum(r["rows"] for r in results),
+        "files": results
     }
 
 
 @router.get("/ingested-sources")
 def list_ingested_sources(db: Session = Depends(get_db)):
     """
-    List all ingested sources
+    List all ingested sources from docs_chunks.
     """
     try:
         sources = db.query(
-            func.distinct(DocumentChunk.source_name).label('source_name')
+            func.distinct(DocsChunk.source_file).label('source_file')
         ).filter(
-            DocumentChunk.source_name.isnot(None)
+            DocsChunk.source_file.isnot(None)
         ).all()
         
-        source_list = [s.source_name for s in sources if s.source_name]
+        source_list = [s.source_file for s in sources if s.source_file]
         
         return {
             "status": "success",

@@ -3,106 +3,110 @@ import logging
 import os
 import tempfile
 import time
+import hashlib
 from datetime import datetime
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Callable
 from sqlalchemy.orm import Session
+from functools import wraps
 
-from app.db import crud, models
+from app.db.database import SessionLocal
+from app.db.repository import DocRepository, BookRepository, IngestionJobRepository
 from app.core.config import settings
 from app.core.logging import logger
 from app.services.chunking_service import split_text_into_chunks
 from app.services.embedding_service import embedding_service
+from app.services.validation_service import DocRow, BookRow
 from app.utils.s3_utils import get_s3_client
+
+def retry_on_exception(max_retries: int = 3, base_delay: float = 1.0):
+    def decorator(func: Callable):
+        @wraps(func)
+        def wrapper(*args, **kwargs):
+            last_exception = None
+            for attempt in range(max_retries):
+                try:
+                    return func(*args, **kwargs)
+                except Exception as e:
+                    last_exception = e
+                    delay = base_delay * (2 ** attempt)
+                    logger.warning(f"Retry {attempt + 1}/{max_retries} for {func.__name__} after {delay}s: {str(e)}")
+                    time.sleep(delay)
+            logger.error(f"Max retries reached for {func.__name__}")
+            raise last_exception
+        return wrapper
+    return decorator
 
 class IndexingService:
     def __init__(self):
         self.s3_client = get_s3_client()
         self.batch_size = 32
 
+    @retry_on_exception(max_retries=3)
     def _download_from_s3(self, bucket: str, key: str) -> str:
-        """Download file from S3 with retry logic (3 attempts)."""
         temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".csv")
         temp_file.close()
-
-        max_attempts = 3
-        for attempt in range(max_attempts):
-            try:
-                logger.info(f"⬇️ Downloading s3://{bucket}/{key} to {temp_file.name} (Attempt {attempt + 1})")
-                self.s3_client.download_file(bucket, key, temp_file.name)
-                logger.info(f"✅ CSV download complete: {key}")
-                return temp_file.name
-            except Exception as e:
-                if attempt < max_attempts - 1:
-                    wait_time = 2 ** attempt
-                    logger.warning(f"⚠️ S3 download failed: {str(e)}. Retrying in {wait_time}s...")
-                    time.sleep(wait_time)
-                else:
-                    logger.error(f"❌ Failed to download from S3 after {max_attempts} attempts: {str(e)}")
-                    if os.path.exists(temp_file.name):
-                        os.remove(temp_file.name)
-                    raise
-
-    def _validate_columns(self, reader: csv.DictReader, required_cols: List[str]):
-        """Validate if required columns exist in the CSV."""
-        if not reader.fieldnames:
-            raise ValueError("CSV file is empty or has no headers")
-        
-        missing = [col for col in required_cols if col not in reader.fieldnames]
-        if missing:
-            raise ValueError(f"Missing required columns in CSV: {', '.join(missing)}")
-
-    def process_documents(self, db: Session, bucket: str, key: str):
-        """
-        Refactored Pipeline for documents:
-        S3 CSV -> Validate -> Batch Chunk -> Batch Embed -> Store -> Job Tracking
-        """
-        job = crud.create_ingestion_job(db, file_key=key)
-        csv_path = None
-        
         try:
-            start_time = time.time()
-            logger.info(f"🚀 Starting document ingestion from s3://{bucket}/{key}")
+            logger.info("ingestion_s3_download_started", extra={"bucket": bucket, "key": key})
+            self.s3_client.download_file(bucket, key, temp_file.name)
+            logger.info("ingestion_s3_download_completed", extra={"bucket": bucket, "key": key})
+            return temp_file.name
+        except Exception as e:
+            if os.path.exists(temp_file.name):
+                os.remove(temp_file.name)
+            raise e
+
+    def _get_file_hash(self, file_path: str) -> str:
+        sha256_hash = hashlib.sha256()
+        with open(file_path, "rb") as f:
+            for byte_block in iter(lambda: f.read(4096), b""):
+                sha256_hash.update(byte_block)
+        return sha256_hash.hexdigest()
+
+    def process_documents(self, bucket: str, key: str):
+        """
+        Main pipeline for generic documents.
+        Downloads -> Streams -> Validates -> Chunks -> Embeds -> Batch Inserts
+        """
+        db = SessionLocal()
+        job_repo = IngestionJobRepository(db)
+        doc_repo = DocRepository(db)
+        job = job_repo.create(file_key=key)
+        
+        csv_path = None
+        try:
             csv_path = self._download_from_s3(bucket, key)
+            file_hash = self._get_file_hash(csv_path)
+            
+            # Simple file-level dedup: check if any chunk with this file_hash exists
+            # In a more advanced version, we'd have a 'processed_files' table.
+            if doc_repo.exists(file_hash, 0):
+                logger.info("ingestion_skipping_duplicate_file", extra={"file_hash": file_hash, "key": key})
+                job_repo.complete(job.id)
+                return
+
+            logger.info("ingestion_started", extra={"bucket": bucket, "key": key, "job_id": job.id})
             
             with open(csv_path, mode='r', encoding='utf-8') as f:
-                # Use DictReader to count exact records correctly, instead of raw lines
-                reader = csv.DictReader(f)
-                total_rows = sum(1 for _ in reader)
-                f.seek(0)
-                
-                # Re-initialize reader after seek
                 reader = csv.DictReader(f)
                 
-                job.total_rows = total_rows
-                db.commit()
-                logger.info(f"📊 Validating CSV with {total_rows} total rows")
-
-                self._validate_columns(reader, ["domain", "sub_domain", "clean_text", "original_filename", "file_hash"])
-
-                all_chunks_to_embed = []  # List of dicts: {text, metadata}
-                
+                all_chunks_to_embed = []
                 processed_rows = 0
-                success_count = 0
-                skipped_count = 0
-                error_count = 0
                 
-                for row in reader:
+                for row_data in reader:
+                    # Skip empty rows silently
+                    if not any(v.strip() if isinstance(v, str) else v is not None for v in row_data.values()):
+                        continue
+                        
                     processed_rows += 1
-                    
-                    file_hash = row.get("file_hash")
-                    domain = row.get("domain")
-                    sub_domain = row.get("sub_domain")
-                    clean_text = row.get("clean_text")
-                    source_file = row.get("original_filename")
-
-                    if not file_hash or not clean_text:
-                        crud.update_job_progress(db, job.id, failed_delta=1)
-                        error_count += 1
+                    try:
+                        valid_row = DocRow(**row_data)
+                    except Exception as e:
+                        logger.warning("ingestion_row_validation_failed", extra={"row": processed_rows, "error": str(e)})
+                        job_repo.update_progress(job.id, failed_delta=1)
                         continue
 
-                    # Chunking
                     chunks = split_text_into_chunks(
-                        clean_text, 
+                        valid_row.clean_text, 
                         chunk_size=settings.CHUNK_SIZE, 
                         overlap=settings.CHUNK_OVERLAP
                     )
@@ -110,275 +114,160 @@ class IndexingService:
                     for i, chunk_text in enumerate(chunks):
                         all_chunks_to_embed.append({
                             "text": chunk_text,
-                            "file_hash": file_hash,
-                            "domain": domain,
-                            "sub_domain": sub_domain,
-                            "source_file": source_file,
+                            "file_hash": valid_row.file_hash,
+                            "domain": valid_row.domain,
+                            "sub_domain": valid_row.sub_domain,
+                            "source_file": valid_row.original_filename,
                             "index": i
                         })
 
-                    # Batch Embedding and Insertion dynamically during loop
                     if len(all_chunks_to_embed) >= self.batch_size:
-                        batch = all_chunks_to_embed[:self.batch_size]
-                        all_chunks_to_embed = all_chunks_to_embed[self.batch_size:]
-                        
-                        batch_texts = [item["text"] for item in batch]
-                        embeddings = embedding_service.generate_embeddings(batch_texts)
-                        
-                        chunks_data = []
-                        for j, item in enumerate(batch):
-                            chunk_metadata = {
-                                "file_hash": item["file_hash"],
-                                "domain": item["domain"],
-                                "sub_domain": item["sub_domain"],
-                                "source_file": item["source_file"],
-                                "chunk_index": item["index"],
-                                "processing_timestamp": datetime.now().isoformat()
-                            }
-                            chunks_data.append({
-                                "file_hash": item["file_hash"],
-                                "domain": item["domain"],
-                                "sub_domain": item["sub_domain"],
-                                "chunk_index": item["index"],
-                                "chunk_text": item["text"],
-                                "embedding": embeddings[j],
-                                "source_file": item["source_file"],
-                                "chunk_metadata": chunk_metadata
-                            })
+                        self._process_and_insert_doc_batch(doc_repo, job_repo, job.id, all_chunks_to_embed)
+                        all_chunks_to_embed = []
 
-                        inserted_count = crud.bulk_insert_docs_chunks(db, chunks_data)
-                        success_count += inserted_count
-                        skipped_count += (len(batch) - inserted_count)
-                        crud.update_job_progress(db, job.id, processed_delta=len(batch), skipped_delta=(len(batch) - inserted_count))
-                        logger.info(f"✅ Processed batch: {inserted_count} inserted, {len(batch) - inserted_count} skipped.")
-
-                    # Log progress dynamically based on threshold
-                    if total_rows > 0 and (processed_rows % max(1, total_rows // 10) == 0):
-                        progress = (processed_rows / total_rows) * 100
-                        logger.info(f"📈 Processing row {processed_rows}/{total_rows} ({progress:.0f}%)")
-
-                # Flush final remaining chunks
                 if all_chunks_to_embed:
-                    batch = all_chunks_to_embed
-                    batch_texts = [item["text"] for item in batch]
-                    embeddings = embedding_service.generate_embeddings(batch_texts)
-                    
-                    chunks_data = []
-                    for j, item in enumerate(batch):
-                        chunk_metadata = {
-                            "file_hash": item["file_hash"],
-                            "domain": item["domain"],
-                            "sub_domain": item["sub_domain"],
-                            "source_file": item["source_file"],
-                            "chunk_index": item["index"],
-                            "processing_timestamp": datetime.now().isoformat()
-                        }
-                        chunks_data.append({
-                            "file_hash": item["file_hash"],
-                            "domain": item["domain"],
-                            "sub_domain": item["sub_domain"],
-                            "chunk_index": item["index"],
-                            "chunk_text": item["text"],
-                            "embedding": embeddings[j],
-                            "source_file": item["source_file"],
-                            "chunk_metadata": chunk_metadata
-                        })
+                    self._process_and_insert_doc_batch(doc_repo, job_repo, job.id, all_chunks_to_embed)
 
-                    inserted_count = crud.bulk_insert_docs_chunks(db, chunks_data)
-                    success_count += inserted_count
-                    skipped_count += (len(batch) - inserted_count)
-                    crud.update_job_progress(db, job.id, processed_delta=len(batch), skipped_delta=(len(batch) - inserted_count))
-                    logger.info(f"✅ Processed final batch: {inserted_count} inserted, {len(batch) - inserted_count} skipped.")
-
-            db.commit()
-            crud.complete_job(db, job.id)
-            
-            elapsed_time = time.time() - start_time
-            logger.info(f"✅ Document ingestion completed in {elapsed_time:.2f}s: total={total_rows}, success={success_count}, "
-                        f"skipped={skipped_count}, failed={error_count}.")
+            job_repo.complete(job.id)
+            logger.info("ingestion_completed", extra={"job_id": job.id, "total_processed_rows": processed_rows})
 
         except Exception as e:
-            db.rollback()
-            logger.exception("❌ Error processing documents")
-            if job:
-                try:
-                    crud.fail_job(db, job.id, str(e))
-                except Exception as inner_e:
-                    logger.error(f"Failed to update job status: {inner_e}")
-            raise
+            logger.exception("ingestion_failed", extra={"job_id": job.id, "error": str(e)})
+            job_repo.fail(job.id, str(e))
         finally:
+            db.close()
             if csv_path and os.path.exists(csv_path):
                 os.remove(csv_path)
 
-    def process_books(self, db: Session, bucket: str, key: str):
-        """
-        Refactored Pipeline for books (already chunked):
-        S3 CSV -> Validate -> Batch Embed -> Store -> Job Tracking
-        """
-        job = crud.create_ingestion_job(db, file_key=key)
-        csv_path = None
+    @retry_on_exception(max_retries=3)
+    def _process_and_insert_doc_batch(self, doc_repo: DocRepository, job_repo: IngestionJobRepository, job_id: int, batch: List[Dict]):
+        texts = [item["text"] for item in batch]
+        embeddings = embedding_service.generate_embeddings(texts)
         
+        chunks_data = []
+        for j, item in enumerate(batch):
+            chunks_data.append({
+                "file_hash": item["file_hash"],
+                "domain": item["domain"],
+                "sub_domain": item["sub_domain"],
+                "chunk_index": item["index"],
+                "chunk_text": item["text"],
+                "embedding": embeddings[j],
+                "source_file": item["source_file"],
+                "chunk_metadata": {
+                    "processor": "v2_refactored",
+                    "timestamp": datetime.now().isoformat()
+                }
+            })
+
+        inserted = doc_repo.bulk_insert(chunks_data)
+        job_repo.update_progress(job_id, processed_delta=len(batch), skipped_delta=(len(batch) - inserted))
+
+    def process_books(self, bucket: str, key: str):
+        """
+        Pipeline for books (pre-chunked).
+        """
+        db = SessionLocal()
+        job_repo = IngestionJobRepository(db)
+        book_repo = BookRepository(db)
+        job = job_repo.create(file_key=key)
+        
+        csv_path = None
         try:
-            start_time = time.time()
-            logger.info(f"🚀 Starting book ingestion from s3://{bucket}/{key}")
             csv_path = self._download_from_s3(bucket, key)
+            file_hash = self._get_file_hash(csv_path)
+
+            if book_repo.exists(file_hash, 0):
+                logger.info("ingestion_skipping_duplicate_book", extra={"file_hash": file_hash, "key": key})
+                job_repo.complete(job.id)
+                return
+
+            logger.info("ingestion_book_started", extra={"bucket": bucket, "key": key, "job_id": job.id})
             
             with open(csv_path, mode='r', encoding='utf-8') as f:
-                # Use DictReader to count exact records correctly, instead of raw lines
-                reader = csv.DictReader(f)
-                total_rows = sum(1 for _ in reader)
-                f.seek(0)
-                
-                # Re-initialize reader after seek
                 reader = csv.DictReader(f)
                 
-                job.total_rows = total_rows
-                db.commit()
-                logger.info(f"📊 Validating Book CSV with {total_rows} total rows")
-
-                self._validate_columns(reader, ["file_hash", "chunk_number", "text"])
-
                 all_chunks = []
-                
                 processed_rows = 0
-                success_count = 0
-                skipped_count = 0
-                error_count = 0
                 
-                for row in reader:
-                    processed_rows += 1
-                    
-                    file_hash = row.get("file_hash")
-                    chunk_number_str = row.get("chunk_number")
-                    try:
-                        chunk_number = int(chunk_number_str) if chunk_number_str else 0
-                    except (ValueError, TypeError):
-                        chunk_number = 0
-                    text = row.get("text")
-                    source_file = row.get("original_filename")
-                    domain = row.get("domain")
-                    sub_domain = row.get("sub_domain")
+                for row_data in reader:
+                    # Skip empty rows silently
+                    if not any(v.strip() if isinstance(v, str) else v is not None for v in row_data.values()):
+                        continue
 
-                    if not file_hash or not text:
-                        crud.update_job_progress(db, job.id, failed_delta=1)
-                        error_count += 1
+                    processed_rows += 1
+                    try:
+                        valid_row = BookRow(**row_data)
+                    except Exception as e:
+                        logger.warning("ingestion_book_row_validation_failed", extra={"row": processed_rows, "error": str(e)})
+                        job_repo.update_progress(job.id, failed_delta=1)
                         continue
 
                     all_chunks.append({
-                        "text": text,
-                        "file_hash": file_hash,
-                        "chunk_number": chunk_number,
-                        "source_file": source_file,
-                        "domain": domain,
-                        "sub_domain": sub_domain
+                        "text": valid_row.text,
+                        "file_hash": valid_row.file_hash,
+                        "chunk_number": valid_row.chunk_number,
+                        "source_file": valid_row.original_filename,
+                        "domain": valid_row.domain,
+                        "sub_domain": valid_row.sub_domain
                     })
 
-                    # Batch Embedding and Insertion dynamically during loop
                     if len(all_chunks) >= self.batch_size:
-                        batch = all_chunks[:self.batch_size]
-                        all_chunks = all_chunks[self.batch_size:]
-                        
-                        batch_texts = [item["text"] for item in batch]
-                        embeddings = embedding_service.generate_embeddings(batch_texts)
-                        
-                        chunks_data = []
-                        for j, item in enumerate(batch):
-                            chunk_metadata = {
-                                "file_hash": item["file_hash"],
-                                "domain": item["domain"],
-                                "sub_domain": item["sub_domain"],
-                                "source_file": item["source_file"],
-                                "chunk_index": item["chunk_number"],
-                                "processing_timestamp": datetime.now().isoformat()
-                            }
-                            chunks_data.append({
-                                "file_hash": item["file_hash"],
-                                "chunk_number": item["chunk_number"],
-                                "chunk_text": item["text"],
-                                "embedding": embeddings[j],
-                                "source_file": item["source_file"],
-                                "chunk_metadata": chunk_metadata
-                            })
+                        self._process_and_insert_book_batch(book_repo, job_repo, job.id, all_chunks)
+                        all_chunks = []
 
-                        inserted_count = crud.bulk_insert_book_chunks(db, chunks_data)
-                        success_count += inserted_count
-                        skipped_count += (len(batch) - inserted_count)
-                        crud.update_job_progress(db, job.id, processed_delta=len(batch), skipped_delta=(len(batch) - inserted_count))
-                        logger.info(f"✅ Processed batch: {inserted_count} inserted, {len(batch) - inserted_count} skipped.")
-
-                    # Log progress dynamically based on threshold
-                    if total_rows > 0 and (processed_rows % max(1, total_rows // 10) == 0):
-                        progress = (processed_rows / total_rows) * 100
-                        logger.info(f"📈 Processing row {processed_rows}/{total_rows} ({progress:.0f}%)")
-
-                # Flush final remaining chunks
                 if all_chunks:
-                    batch = all_chunks
-                    batch_texts = [item["text"] for item in batch]
-                    embeddings = embedding_service.generate_embeddings(batch_texts)
-                    
-                    chunks_data = []
-                    for j, item in enumerate(batch):
-                        chunk_metadata = {
-                            "file_hash": item["file_hash"],
-                            "domain": item["domain"],
-                            "sub_domain": item["sub_domain"],
-                            "source_file": item["source_file"],
-                            "chunk_index": item["chunk_number"],
-                            "processing_timestamp": datetime.now().isoformat()
-                        }
-                        chunks_data.append({
-                            "file_hash": item["file_hash"],
-                            "chunk_number": item["chunk_number"],
-                            "chunk_text": item["text"],
-                            "embedding": embeddings[j],
-                            "source_file": item["source_file"],
-                            "chunk_metadata": chunk_metadata
-                        })
+                    self._process_and_insert_book_batch(book_repo, job_repo, job.id, all_chunks)
 
-                    inserted_count = crud.bulk_insert_book_chunks(db, chunks_data)
-                    success_count += inserted_count
-                    skipped_count += (len(batch) - inserted_count)
-                    crud.update_job_progress(db, job.id, processed_delta=len(batch), skipped_delta=(len(batch) - inserted_count))
-                    logger.info(f"✅ Processed final batch: {inserted_count} inserted, {len(batch) - inserted_count} skipped.")
-
-            db.commit()
-            crud.complete_job(db, job.id)
-            
-            elapsed_time = time.time() - start_time
-            logger.info(f"✅ Book ingestion completed in {elapsed_time:.2f}s: total={total_rows}, success={success_count}, "
-                        f"skipped={skipped_count}, failed={error_count}.")
+            job_repo.complete(job.id)
+            logger.info("ingestion_book_completed", extra={"job_id": job.id, "total_processed_rows": processed_rows})
 
         except Exception as e:
-            db.rollback()
-            logger.exception("❌ Error processing books")
-            if job:
-                try:
-                    crud.fail_job(db, job.id, str(e))
-                except Exception as inner_e:
-                    logger.error(f"Failed to update job status: {inner_e}")
-            raise
+            logger.exception("ingestion_book_failed", extra={"job_id": job.id, "error": str(e)})
+            job_repo.fail(job.id, str(e))
         finally:
+            db.close()
             if csv_path and os.path.exists(csv_path):
                 os.remove(csv_path)
 
-    def ingest_cleaned_csv(
-        self,
-        csv_file_path: str,
-        db: Session,
-        source_file_name: str = None
-    ) -> Dict[str, Any]:
+    @retry_on_exception(max_retries=3)
+    def _process_and_insert_book_batch(self, book_repo: BookRepository, job_repo: IngestionJobRepository, job_id: int, batch: List[Dict]):
+        texts = [item["text"] for item in batch]
+        embeddings = embedding_service.generate_embeddings(texts)
+        
+        chunks_data = []
+        for j, item in enumerate(batch):
+            chunks_data.append({
+                "file_hash": item["file_hash"],
+                "chunk_number": item["chunk_number"],
+                "chunk_text": item["text"],
+                "embedding": embeddings[j],
+                "source_file": item["source_file"],
+                "chunk_metadata": {
+                    "domain": item["domain"],
+                    "sub_domain": item["sub_domain"],
+                    "processor": "v2_refactored",
+                    "timestamp": datetime.now().isoformat()
+                }
+            })
+
+        inserted = book_repo.bulk_insert(chunks_data)
+        job_repo.update_progress(job_id, processed_delta=len(batch), skipped_delta=(len(batch) - inserted))
+
+    def ingest_cleaned_csv(self, csv_file_path: str, source_file_name: str = None) -> Dict[str, Any]:
         """
-        Ingest cleaned CSV file into PostgreSQL (pgvector).
-        Uses batching for performance and wraps in a safe transaction.
+        Manual CSV ingestion (retains legacy path but updated to use repository and streaming)
         """
+        db = SessionLocal()
+        doc_repo = DocRepository(db)
+        
         if not os.path.exists(csv_file_path):
             raise FileNotFoundError(f"CSV file not found: {csv_file_path}")
 
         if source_file_name is None:
             source_file_name = os.path.basename(csv_file_path)
         
-        logger.info("📥 Starting manual CSV ingestion: %s (source: %s)", csv_file_path, source_file_name)
+        logger.info("ingestion_manual_started", extra={"file": csv_file_path})
 
         row_count = 0
         batch_rows = []
@@ -386,7 +275,9 @@ class IndexingService:
             with open(csv_file_path, newline="", encoding="utf-8-sig") as f:
                 reader = csv.DictReader(f)
                 for idx, row in enumerate(reader, start=1):
-                    content = (row.get("remaining") or "").strip()
+                    # For manual ingestion, we might need a different row model or adapt it
+                    # Here we follow the previous logic but with repo
+                    content = (row.get("remaining") or row.get("clean_text") or "").strip()
                     if not content:
                         continue
                     
@@ -397,55 +288,49 @@ class IndexingService:
                     })
                     
                     if len(batch_rows) >= self.batch_size:
-                        self._process_csv_batch(db, batch_rows, source_file_name)
+                        self._process_manual_batch(doc_repo, batch_rows, source_file_name)
                         row_count += len(batch_rows)
                         batch_rows = []
                 
-                # Process remaining
                 if batch_rows:
-                    self._process_csv_batch(db, batch_rows, source_file_name)
+                    self._process_manual_batch(doc_repo, batch_rows, source_file_name)
                     row_count += len(batch_rows)
 
-            db.commit()
-            logger.info("✅ CSV ingestion complete: %d rows indexed", row_count)
-
+            logger.info("ingestion_manual_completed", extra={"rows": row_count})
             return {
                 "status": "success",
                 "rows": row_count,
                 "csv": os.path.basename(csv_file_path),
                 "ingested_at": datetime.utcnow().isoformat() + "Z",
             }
-
         except Exception as e:
-            db.rollback()
-            logger.exception(f"❌ Manual CSV ingestion failed: {str(e)}")
+            logger.exception("ingestion_manual_failed", extra={"error": str(e)})
             raise
+        finally:
+            db.close()
 
-    def _process_csv_batch(self, db: Session, batch_rows: List[Dict], source_file_name: str):
-        """Helper to process a batch of CSV rows."""
+    @retry_on_exception(max_retries=3)
+    def _process_manual_batch(self, doc_repo: DocRepository, batch_rows: List[Dict], source_file_name: str):
         texts = [item["content"] for item in batch_rows]
         embeddings = embedding_service.generate_embeddings(texts)
         
+        chunks_data = []
         for i, item in enumerate(batch_rows):
             row = item["row"]
-            crud.insert_document(
-                db=db,
-                content=item["content"],
-                embedding=embeddings[i],
-                metadata={
-                    "notice_type": row.get("notice_type", ""),
-                    "assessment_year": row.get("assessment_year", ""),
-                    "section": row.get("section", ""),
-                    "original_filename": row.get("original_filename", ""),
-                    "processed_at": row.get("processed_at", ""),
-                    "source": "csv_ingestion",
-                    "source_name": source_file_name,
-                    "row_number": item["idx"],
-                    "file_type": "csv",
-                    "csv_source_file": source_file_name,
+            chunks_data.append({
+                "file_hash": row.get("file_hash") or f"manual_{hash(item['content'])}",
+                "domain": row.get("domain", "manual"),
+                "sub_domain": row.get("sub_domain", "manual"),
+                "chunk_index": item["idx"],
+                "chunk_text": item["content"],
+                "embedding": embeddings[i],
+                "source_file": source_file_name,
+                "chunk_metadata": {
+                    "source": "manual_ingestion",
+                    "row_number": item["idx"]
                 }
-            )
-        logger.info(f"➕ Inserted batch of {len(batch_rows)} rows")
+            })
+        doc_repo.bulk_insert(chunks_data)
 
 # Global instance
 indexing_service = IndexingService()

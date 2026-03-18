@@ -55,7 +55,6 @@ def upload_csv_from_s3(db: Session = Depends(get_db)):
                 s3_filename = os.path.basename(csv_path)
                 result = indexing_service.ingest_cleaned_csv(
                     csv_file_path=csv_path,
-                    db=db,
                     source_file_name=s3_filename
                 )
                 total_rows += result["rows"]
@@ -124,7 +123,6 @@ async def upload_csv_manual(
 
         result = indexing_service.ingest_cleaned_csv(
             csv_file_path=file_path,
-            db=db,
             source_file_name=file.filename
         )
 

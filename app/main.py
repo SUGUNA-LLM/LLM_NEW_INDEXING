@@ -32,29 +32,12 @@ async def lifespan(app: FastAPI):
         logger.info("✅ Database tables initialized (if not exists)")
 
         with engine.connect() as conn:
-            # Step 2.5: Inject Unique Constraints for Deduplication to existing tables
-            try:
-                conn.execute(text("ALTER TABLE docs_chunks ADD CONSTRAINT uix_docs_file_chunk UNIQUE (file_hash, chunk_index);"))
-                conn.commit()
-                logger.info("✅ Unique constraint uix_docs_file_chunk applied")
-            except Exception as e:
-                conn.rollback()
-                logger.debug(f"ℹ️ Constraint uix_docs_file_chunk likely exists: {str(e)}")
-
-            try:
-                conn.execute(text("ALTER TABLE book_chunks ADD CONSTRAINT uix_book_file_chunk UNIQUE (file_hash, chunk_number);"))
-                conn.commit()
-                logger.info("✅ Unique constraint uix_book_file_chunk applied")
-            except Exception as e:
-                conn.rollback()
-                logger.debug(f"ℹ️ Constraint uix_book_file_chunk likely exists: {str(e)}")
-
             # Basic DB connectivity check
             conn.execute(text("SELECT 1"))
             logger.info("✅ PostgreSQL connection successful")
 
-            # Check required tables
-            tables = ["document_chunks", "docs_chunks", "book_chunks"]
+            # Check required tables (only the ones we use now)
+            tables = ["docs_chunks", "book_chunks", "ingestion_jobs"]
             for table_name in tables:
                 result = conn.execute(
                     text("""

@@ -16,8 +16,7 @@ router = APIRouter(
 async def ingest_documents(
     background_tasks: BackgroundTasks,
     bucket: str = settings.S3_BUCKET_NAME,
-    key: str = "output/master_documents.csv",
-    db: Session = Depends(get_db)
+    key: str = "output/master_documents.csv"
 ):
     """
     Ingest general documents from a master CSV in S3.
@@ -28,7 +27,8 @@ async def ingest_documents(
     logger.info(f"🚀 Starting document ingestion from s3://{bucket}/{key}")
     
     # Run in background to avoid timeout
-    background_tasks.add_task(indexing_service.process_documents, db, bucket, key)
+    # DB session is now handled inside indexing_service
+    background_tasks.add_task(indexing_service.process_documents, bucket, key)
     
     return {
         "status": "processing",
