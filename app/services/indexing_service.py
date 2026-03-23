@@ -1,4 +1,5 @@
 import csv
+import sys
 import logging
 import os
 import tempfile
@@ -35,6 +36,9 @@ def retry_on_exception(max_retries: int = 3, base_delay: float = 1.0):
             raise last_exception
         return wrapper
     return decorator
+
+# Increase CSV field size limit to handle large document fields (e.g. 10MB)
+csv.field_size_limit(10 * 1024 * 1024)
 
 class IndexingService:
     def __init__(self):
