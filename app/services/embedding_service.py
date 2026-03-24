@@ -16,7 +16,7 @@ class EmbeddingService:
         if not text:
             return [0.0] * settings.EMBEDDING_DIMENSION
             
-        embedding = self.model.encode(text)
+        embedding = self.model.encode(text, show_progress_bar=False)
         return embedding.tolist()
 
     def generate_embeddings(self, texts: List[str]) -> List[List[float]]:
@@ -26,7 +26,7 @@ class EmbeddingService:
         if not texts:
             return []
             
-        embeddings = self.model.encode(texts)
+        embeddings = self.model.encode(texts, show_progress_bar=False)
         return embeddings.tolist()
 
 @lru_cache(maxsize=1)

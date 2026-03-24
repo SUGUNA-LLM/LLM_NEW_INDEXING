@@ -76,6 +76,7 @@ class IndexingService:
         doc_repo = DocRepository(db)
         job = job_repo.create(file_key=key)
         
+        start_time = time.time()
         csv_path = None
         try:
             csv_path = self._download_from_s3(bucket, key)
@@ -85,10 +86,10 @@ class IndexingService:
             # In a more advanced version, we'd have a 'processed_files' table.
             if doc_repo.exists(file_hash, 0):
                 logger.info("ingestion_skipping_duplicate_file", extra={"file_hash": file_hash, "key": key})
-                job_repo.complete(job.id)
+                job_repo.complete(job.id, total_rows=0)
                 return
 
-            logger.info("ingestion_started", extra={"bucket": bucket, "key": key, "job_id": job.id})
+            logger.info("INGESTION STARTED", extra={"job_id": job.id, "file": key})
             
             with open(csv_path, mode='r', encoding='utf-8') as f:
                 reader = csv.DictReader(f)
@@ -102,6 +103,11 @@ class IndexingService:
                         continue
                         
                     processed_rows += 1
+                    
+                    # Progress update every 100 rows
+                    if processed_rows % 100 == 0:
+                        logger.info("progress_update", extra={"processed_rows": processed_rows, "job_id": job.id})
+
                     try:
                         valid_row = DocRow(**row_data)
                     except Exception as e:
@@ -132,11 +138,26 @@ class IndexingService:
                 if all_chunks_to_embed:
                     self._process_and_insert_doc_batch(doc_repo, job_repo, job.id, all_chunks_to_embed)
 
-            job_repo.complete(job.id)
-            logger.info("ingestion_completed", extra={"job_id": job.id, "total_processed_rows": processed_rows})
+            # Safety check
+            if processed_rows == 0:
+                logger.warning("No rows processed — possible parsing issue", extra={"job_id": job.id})
+
+            # Final total_rows update
+            logger.info("updating_total_rows", extra={"job_id": job.id, "total_rows": processed_rows})
+            job_repo.complete(job.id, total_rows=processed_rows)
+            
+            total_time = time.time() - start_time
+            logger.info(
+                "INGESTION COMPLETED", 
+                extra={
+                    "job_id": job.id, 
+                    "total_rows": processed_rows,
+                    "duration_seconds": round(total_time, 2)
+                }
+            )
 
         except Exception as e:
-            logger.exception("ingestion_failed", extra={"job_id": job.id, "error": str(e)})
+            logger.error("INGESTION FAILED", extra={"job_id": job.id, "error": str(e)})
             job_repo.fail(job.id, str(e))
         finally:
             db.close()
@@ -176,6 +197,7 @@ class IndexingService:
         book_repo = BookRepository(db)
         job = job_repo.create(file_key=key)
         
+        start_time = time.time()
         csv_path = None
         try:
             csv_path = self._download_from_s3(bucket, key)
@@ -183,10 +205,10 @@ class IndexingService:
 
             if book_repo.exists(file_hash, 0):
                 logger.info("ingestion_skipping_duplicate_book", extra={"file_hash": file_hash, "key": key})
-                job_repo.complete(job.id)
+                job_repo.complete(job.id, total_rows=0)
                 return
 
-            logger.info("ingestion_book_started", extra={"bucket": bucket, "key": key, "job_id": job.id})
+            logger.info("INGESTION STARTED", extra={"job_id": job.id, "file": key})
             
             with open(csv_path, mode='r', encoding='utf-8') as f:
                 reader = csv.DictReader(f)
@@ -200,6 +222,11 @@ class IndexingService:
                         continue
 
                     processed_rows += 1
+                    
+                    # Progress update every 100 rows
+                    if processed_rows % 100 == 0:
+                        logger.info("progress_update", extra={"processed_rows": processed_rows, "job_id": job.id})
+
                     try:
                         valid_row = BookRow(**row_data)
                     except Exception as e:
@@ -223,11 +250,26 @@ class IndexingService:
                 if all_chunks:
                     self._process_and_insert_book_batch(book_repo, job_repo, job.id, all_chunks)
 
-            job_repo.complete(job.id)
-            logger.info("ingestion_book_completed", extra={"job_id": job.id, "total_processed_rows": processed_rows})
+            # Safety check
+            if processed_rows == 0:
+                logger.warning("No rows processed — possible parsing issue", extra={"job_id": job.id})
+
+            # Final total_rows update
+            logger.info("updating_total_rows", extra={"job_id": job.id, "total_rows": processed_rows})
+            job_repo.complete(job.id, total_rows=processed_rows)
+            
+            total_time = time.time() - start_time
+            logger.info(
+                "INGESTION COMPLETED", 
+                extra={
+                    "job_id": job.id, 
+                    "total_rows": processed_rows,
+                    "duration_seconds": round(total_time, 2)
+                }
+            )
 
         except Exception as e:
-            logger.exception("ingestion_book_failed", extra={"job_id": job.id, "error": str(e)})
+            logger.error("INGESTION FAILED", extra={"job_id": job.id, "error": str(e)})
             job_repo.fail(job.id, str(e))
         finally:
             db.close()

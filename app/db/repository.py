@@ -125,8 +125,11 @@ class IngestionJobRepository(BaseRepository[models.IngestionJob]):
             self.db.refresh(job)
         return job
 
-    def complete(self, job_id: int) -> Optional[models.IngestionJob]:
-        return self.update(job_id, status="completed", completed_at=datetime.now())
+    def complete(self, job_id: int, total_rows: int = None) -> Optional[models.IngestionJob]:
+        update_data = {"status": "completed", "completed_at": datetime.now()}
+        if total_rows is not None:
+            update_data["total_rows"] = total_rows
+        return self.update(job_id, **update_data)
 
     def fail(self, job_id: int, error_message: str) -> Optional[models.IngestionJob]:
         return self.update(job_id, status="failed", error_message=error_message, completed_at=datetime.now())
