@@ -29,7 +29,8 @@ class StructuredLogger(logging.LoggerAdapter):
                 **extra
             }
             # Print as JSON string
-            print(json.dumps(structured_msg), file=sys.stdout)
+            # ensure_ascii=False so emojis render in terminal output
+            print(json.dumps(structured_msg, ensure_ascii=False), file=sys.stdout)
 
 # Simple setup for structured logging
 logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)

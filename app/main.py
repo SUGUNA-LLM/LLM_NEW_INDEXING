@@ -16,7 +16,7 @@ from app.core.logging import logger
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Startup
-    logger.info("🚀 LLM RAG Ingestion Service starting with PostgreSQL + pgvector")
+    logger.info("🚀 Started: LLM RAG Ingestion Service (PostgreSQL + pgvector)")
     
     app.state.DB_AVAILABLE = True
     
@@ -25,19 +25,33 @@ async def lifespan(app: FastAPI):
         with engine.connect() as conn:
             conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
             conn.commit()
-            logger.info("✅ pgvector extension ensured")
+            logger.info("✅ Ready: pgvector extension ensured")
 
         # Step 2: Create tables if they don't exist
         models.Base.metadata.create_all(bind=engine)
-        logger.info("✅ Database tables initialized (if not exists)")
+        logger.info("✅ Ready: DB tables created (if missing)")
 
         with engine.connect() as conn:
             # Basic DB connectivity check
             conn.execute(text("SELECT 1"))
-            logger.info("✅ PostgreSQL connection successful")
+            logger.info("✅ Ready: PostgreSQL connection OK")
 
-            # Check required tables (only the ones we use now)
-            tables = ["docs_chunks", "book_chunks", "ingestion_jobs"]
+            # Step 3: Lightweight migrations for existing DBs
+            # - existing `page_index_jobs` table in your DB dump does not have `doc_id`
+            conn.execute(text("ALTER TABLE IF EXISTS public.page_index_jobs ADD COLUMN IF NOT EXISTS doc_id text"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS page_index_jobs_doc_id_idx ON public.page_index_jobs(doc_id)"))
+            conn.commit()
+            logger.info("✅ Ready: migrations applied (page_index_jobs.doc_id)")
+
+            # Check required tables
+            tables = [
+                "docs_chunks",
+                "book_chunks",
+                "ingestion_jobs",
+                "ingestion_runs",
+                "page_index_jobs",
+                "page_index_nodes",
+            ]
             for table_name in tables:
                 result = conn.execute(
                     text("""
@@ -53,18 +67,18 @@ async def lifespan(app: FastAPI):
                 if exists:
                     logger.info(f"✅ Table found: {table_name}")
                 else:
-                    logger.error(f"❌ Table MISSING: {table_name}")
+                    logger.error(f"❌ Table missing: {table_name}")
 
-            logger.info("🚀 Database check completed successfully")
+            logger.info("✅ Completed: DB startup checks")
 
     except Exception as e:
-        logger.exception(f"❌ DATABASE STARTUP CHECK FAILED: {str(e)}")
+        logger.exception(f"❌ Failed: DB startup checks: {str(e)}")
         app.state.DB_AVAILABLE = False
     
     yield
     
     # Shutdown
-    logger.info("🛑 LLM Ingestion Service shutting down")
+    logger.info("🛑 Stopped: LLM Ingestion Service")
 
 
 app = FastAPI(

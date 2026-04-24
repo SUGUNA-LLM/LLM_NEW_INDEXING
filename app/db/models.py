@@ -1,7 +1,10 @@
+import uuid
+
 from sqlalchemy import Column, Integer, String, Text, TIMESTAMP, JSON, Index, UniqueConstraint
 from sqlalchemy.sql import func
 from pgvector.sqlalchemy import Vector
 from app.db.database import Base
+from sqlalchemy.dialects.postgresql import JSONB
 
 
 class DocsChunk(Base):
@@ -64,3 +67,51 @@ class IngestionJob(Base):
     error_message = Column(Text, nullable=True)
     started_at = Column(TIMESTAMP, server_default=func.now())
     completed_at = Column(TIMESTAMP, nullable=True)
+
+
+class IngestionRun(Base):
+    __tablename__ = "ingestion_runs"
+
+    doc_id = Column(Text, primary_key=True)
+    status = Column(String(50), default="pending")  # pending, processing, completed, failed
+    vector_processed = Column(Integer, default=0)
+    pageindex_processed = Column(Integer, default=0)
+    error_message = Column(Text, nullable=True)
+    created_at = Column(TIMESTAMP, server_default=func.now())
+    updated_at = Column(TIMESTAMP, server_default=func.now(), onupdate=func.now())
+
+
+class PageIndexJob(Base):
+    __tablename__ = "page_index_jobs"
+
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    doc_id = Column(Text, index=True, nullable=False)
+    filename = Column(String, nullable=False)
+    status = Column(String(50), default="pending")
+    options = Column(JSON, nullable=True)
+    result = Column(JSONB, nullable=True)
+    error = Column(Text, nullable=True)
+    created_at = Column(TIMESTAMP, server_default=func.now())
+    updated_at = Column(TIMESTAMP, server_default=func.now(), onupdate=func.now())
+
+
+class PageIndexNode(Base):
+    __tablename__ = "page_index_nodes"
+
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    job_id = Column(String, index=True, nullable=False)
+    doc_id = Column(Text, index=True, nullable=False)
+
+    node_id = Column(String, index=True, nullable=True)
+    parent_id = Column(String, index=True, nullable=True)
+    level = Column(Integer, default=0)
+
+    title = Column(Text, nullable=True)
+    content = Column(Text, nullable=True)
+    summary = Column(Text, nullable=True)
+
+    created_at = Column(TIMESTAMP, server_default=func.now())
+
+    __table_args__ = (
+        Index("page_index_nodes_doc_node_idx", "doc_id", "node_id"),
+    )

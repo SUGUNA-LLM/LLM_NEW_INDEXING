@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Ingestion Dashboard</title>
+    <style>
+      body { font-family: system-ui, Segoe UI, Roboto, Arial, sans-serif; background:#0b1220; color:#e8eefc; margin:0; }
+      .wrap { max-width: 980px; margin: 0 auto; padding: 28px 18px 40px; }
+      h1 { margin: 0 0 14px; font-size: 28px; }
+      .card { background:#111a2e; border:1px solid rgba(255,255,255,0.08); border-radius:12px; padding:14px; margin:14px 0; }
+      button { background:#2f6bff; color:#fff; border:0; padding:10px 14px; border-radius:10px; cursor:pointer; font-weight:700; }
+      button:disabled { opacity:.65; cursor:not-allowed; }
+      #status { margin-top: 10px; color:#c7d2fe; }
+      table { width:100%; border-collapse:collapse; }
+      th, td { padding:10px 8px; border-bottom:1px solid rgba(255,255,255,0.08); font-size:14px; text-align:left; }
+      th { color:#b8c2e6; }
+      .pill { display:inline-block; padding:3px 8px; border-radius:999px; font-size:12px; font-weight:800; }
+      .ok { background: rgba(34,197,94,.18); color:#6ee7b7; }
+      .bad { background: rgba(239,68,68,.18); color:#fca5a5; }
+      .mid { background: rgba(234,179,8,.18); color:#fde68a; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <h1>Ingestion Dashboard</h1>
+
+      <div class="card">
+        <div style="display:flex; gap:10px; align-items:center;">
+          <button id="runBtn">Run Ingestion</button>
+          <button id="resetBtn" style="background:#334155;">Reset UI</button>
+        </div>
+        <div id="status">Idle.</div>
+      </div>
+
+      <div class="card">
+        <div style="font-weight:800; margin-bottom:10px;">Results</div>
+        <table>
+          <thead>
+            <tr>
+              <th>Doc ID</th>
+              <th>Vector</th>
+              <th>PageIndex</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <script>
+      const runBtn = document.getElementById("runBtn");
+      const resetBtn = document.getElementById("resetBtn");
+      const statusEl = document.getElementById("status");
+      const rowsEl = document.getElementById("rows");
+      let resetVersion = 0;
+      let hideResults = false;
+
+      const pill = (v) => {
+        if (v === true) return `<span class="pill ok">OK</span>`;
+        if (v === false) return `<span class="pill bad">NO</span>`;
+        return `<span class="pill mid">—</span>`;
+      };
+
+      const statusPill = (s) => {
+        const v = (s || "").toLowerCase();
+        if (v === "completed") return `<span class="pill ok">completed</span>`;
+        if (v === "failed") return `<span class="pill bad">failed</span>`;
+        if (v === "processing") return `<span class="pill mid">processing</span>`;
+        return `<span class="pill mid">${s || "unknown"}</span>`;
+      };
+
+      function render(list) {
+        rowsEl.innerHTML = "";
+        (list || []).forEach(r => {
+          const tr = document.createElement("tr");
+          tr.innerHTML = `
+            <td class="mono">${r.doc_id || ""}</td>
+            <td>${pill(r.vector_processed)}</td>
+            <td>${pill(r.pageindex_processed)}</td>
+            <td>${statusPill(r.status)}</td>
+          `;
+          rowsEl.appendChild(tr);
+        });
+      }
+
+      async function poll() {
+        try {
+          const res = await fetch("/api/ingestion/ingest/status");
+          const payload = await res.json();
+          if (typeof payload.reset_version === "number" && payload.reset_version !== resetVersion) {
+            resetVersion = payload.reset_version;
+            render([]);
+            hideResults = true;
+          }
+          if (!hideResults) {
+            render(payload.results || []);
+          }
+        } catch (e) {
+          // ignore
+        }
+      }
+
+      runBtn.addEventListener("click", async () => {
+        runBtn.disabled = true;
+        statusEl.textContent = "Processing started...";
+        hideResults = false;
+        try {
+          await fetch("/api/ingestion/ingest/run", { method: "POST" });
+        } finally {
+          runBtn.disabled = false;
+        }
+      });
+
+      resetBtn.addEventListener("click", async () => {
+        resetBtn.disabled = true;
+        statusEl.textContent = "Resetting UI...";
+        try {
+          const res = await fetch("/api/ingestion/ingest/reset", { method: "POST" });
+          const data = await res.json();
+          resetVersion = data.reset_version || resetVersion + 1;
+          render([]);
+          hideResults = true;
+          statusEl.textContent = data.message || "Reset done.";
+        } catch (e) {
+          statusEl.textContent = "Reset failed.";
+        } finally {
+          resetBtn.disabled = false;
+        }
+      });
+
+      poll();
+      setInterval(poll, 2000);
+    </script>
+  </body>
+</html>
+

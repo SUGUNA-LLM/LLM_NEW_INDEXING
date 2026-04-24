@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy import text, func
 from datetime import datetime
+import uuid
 
 from app.db import models
 from app.core.logging import logger
@@ -133,3 +134,109 @@ class IngestionJobRepository(BaseRepository[models.IngestionJob]):
 
     def fail(self, job_id: int, error_message: str) -> Optional[models.IngestionJob]:
         return self.update(job_id, status="failed", error_message=error_message, completed_at=datetime.now())
+
+
+class IngestionRunRepository(BaseRepository[models.IngestionRun]):
+    model = models.IngestionRun
+
+    def already_processed(self, doc_id: str) -> bool:
+        row = self.db.query(models.IngestionRun).filter(models.IngestionRun.doc_id == doc_id).first()
+        return bool(row and row.status == "completed" and row.vector_processed and row.pageindex_processed)
+
+    def upsert(
+        self,
+        *,
+        doc_id: str,
+        status: Optional[str] = None,
+        vector_processed: Optional[bool] = None,
+        pageindex_processed: Optional[bool] = None,
+        error_message: Optional[str] = None,
+    ) -> models.IngestionRun:
+        row = self.db.query(models.IngestionRun).filter(models.IngestionRun.doc_id == doc_id).first()
+        if row is None:
+            row = models.IngestionRun(
+                doc_id=doc_id,
+                status=status or "pending",
+                vector_processed=int(bool(vector_processed)) if vector_processed is not None else 0,
+                pageindex_processed=int(bool(pageindex_processed)) if pageindex_processed is not None else 0,
+                error_message=error_message,
+            )
+            self.db.add(row)
+        else:
+            if status is not None:
+                row.status = status
+            if vector_processed is not None:
+                row.vector_processed = int(bool(vector_processed))
+            if pageindex_processed is not None:
+                row.pageindex_processed = int(bool(pageindex_processed))
+            if error_message is not None:
+                row.error_message = error_message
+        self.db.commit()
+        self.db.refresh(row)
+        return row
+
+    def list_recent(self, limit: int = 200) -> List[models.IngestionRun]:
+        return (
+            self.db.query(models.IngestionRun)
+            .order_by(models.IngestionRun.updated_at.desc())
+            .limit(limit)
+            .all()
+        )
+
+
+class PageIndexJobRepository(BaseRepository[models.PageIndexJob]):
+    model = models.PageIndexJob
+
+    def create(self, **kwargs) -> models.PageIndexJob:
+        job = models.PageIndexJob(**kwargs)
+        self.db.add(job)
+        self.db.commit()
+        self.db.refresh(job)
+        return job
+
+    def already_completed(self, doc_id: str) -> bool:
+        return (
+            self.db.query(models.PageIndexJob)
+            .filter(models.PageIndexJob.doc_id == doc_id, models.PageIndexJob.status == "completed")
+            .first()
+            is not None
+        )
+
+    def complete(self, job_id: str, result: Dict[str, Any]) -> Optional[models.PageIndexJob]:
+        return self.update(job_id, status="completed", result=result, updated_at=datetime.now())
+
+    def fail_latest(self, doc_id: str, error: str) -> None:
+        job = (
+            self.db.query(models.PageIndexJob)
+            .filter(models.PageIndexJob.doc_id == doc_id)
+            .order_by(models.PageIndexJob.created_at.desc())
+            .first()
+        )
+        if job:
+            job.status = "failed"
+            job.error = error
+            self.db.commit()
+
+
+class PageIndexNodeRepository(BaseRepository[models.PageIndexNode]):
+    model = models.PageIndexNode
+
+    def replace_for_doc(self, *, doc_id: str, job_id: str, rows: List[Dict[str, Any]]) -> int:
+        self.db.query(models.PageIndexNode).filter(models.PageIndexNode.doc_id == doc_id).delete()
+        inserted = 0
+        for r in rows:
+            node = models.PageIndexNode(
+                id=str(uuid.uuid4()),
+                job_id=job_id,
+                doc_id=doc_id,
+                node_id=r.get("node_id"),
+                parent_id=r.get("parent_id"),
+                level=int(r.get("level") or 0),
+                title=r.get("title"),
+                content=r.get("content"),
+                summary=r.get("summary"),
+            )
+            self.db.add(node)
+            inserted += 1
+        self.db.commit()
+        return inserted
