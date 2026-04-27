@@ -1,4 +1,5 @@
 import asyncio
+import os
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
@@ -43,10 +44,25 @@ class IngestionService:
             doc_ids = list_doc_ids()
             logger.info("🚀 Started: ingestion run", extra={"doc_count": len(doc_ids)})
 
-            results: List[IngestionResult] = []
-            for doc_id in doc_ids:
-                results.append(await self.process_document(doc_id))
-            return [r.to_dict() for r in results]
+            max_concurrent_docs = int(os.getenv("INGESTION_MAX_CONCURRENT_DOCS", "3"))
+            semaphore = asyncio.Semaphore(max_concurrent_docs)
+
+            async def process_with_sem(doc_id: str):
+                async with semaphore:
+                    return await self.process_document(doc_id)
+
+            results = await asyncio.gather(
+                *[process_with_sem(doc_id) for doc_id in doc_ids],
+                return_exceptions=True,
+            )
+
+            output: List[Dict[str, Any]] = []
+            for doc_id, r in zip(doc_ids, results):
+                if isinstance(r, Exception):
+                    output.append({"doc_id": doc_id, "status": "failed", "error": str(r)})
+                else:
+                    output.append(r.to_dict())
+            return output
         finally:
             async with self._run_lock:
                 self._is_running = False

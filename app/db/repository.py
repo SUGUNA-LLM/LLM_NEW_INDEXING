@@ -5,6 +5,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy import text, func
 from datetime import datetime
 import uuid
+from sqlalchemy.exc import InvalidRequestError
 
 from app.db import models
 from app.core.logging import logger
@@ -27,7 +28,16 @@ class BaseRepository(Generic[T]):
                 if hasattr(obj, key):
                     setattr(obj, key, value)
             self.db.commit()
-            self.db.refresh(obj)
+            # Some backends / session states can make refresh fail even after commit
+            # (e.g., instance is expired/detached or row was modified externally).
+            # Refresh is nice-to-have; do not crash pipeline if it fails.
+            try:
+                self.db.refresh(obj)
+            except InvalidRequestError:
+                pass
+            except Exception:
+                # Keep behavior robust for background tasks
+                pass
         return obj
 
     def delete(self, id: Any) -> bool:

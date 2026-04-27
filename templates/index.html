@@ -27,11 +27,29 @@
       <h1>Ingestion Dashboard</h1>
 
       <div class="card">
-        <div style="display:flex; gap:10px; align-items:center;">
+        <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
           <button id="runBtn">Run Ingestion</button>
+          <button id="vectorBtn" style="background:#2563eb;">Vector</button>
+          <button id="pageBtn" style="background:#7c3aed;">PageIndex</button>
           <button id="resetBtn" style="background:#334155;">Reset UI</button>
         </div>
         <div id="status">Idle.</div>
+      </div>
+
+      <div class="card" id="uploadCard" style="display:none;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
+          <div style="font-weight:800;">
+            Upload for <span id="modeLabel" class="mono">vector</span>
+          </div>
+          <button id="closeUploadBtn" style="background:#334155;">Close</button>
+        </div>
+        <div style="margin-top:10px; display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+          <input id="fileInput" type="file" multiple style="color:#c7d2fe;" />
+          <button id="uploadBtn" style="background:#10b981;">Upload & Run</button>
+        </div>
+        <div style="margin-top:8px; color:#b8c2e6; font-size:13px;">
+          Vector expects text/markdown. PageIndex expects PDFs.
+        </div>
       </div>
 
       <div class="card">
@@ -52,11 +70,20 @@
 
     <script>
       const runBtn = document.getElementById("runBtn");
+      const vectorBtn = document.getElementById("vectorBtn");
+      const pageBtn = document.getElementById("pageBtn");
       const resetBtn = document.getElementById("resetBtn");
       const statusEl = document.getElementById("status");
       const rowsEl = document.getElementById("rows");
+      const uploadCard = document.getElementById("uploadCard");
+      const modeLabel = document.getElementById("modeLabel");
+      const fileInput = document.getElementById("fileInput");
+      const uploadBtn = document.getElementById("uploadBtn");
+      const closeUploadBtn = document.getElementById("closeUploadBtn");
+
       let resetVersion = 0;
       let hideResults = false;
+      let uploadMode = "vector"; // vector | pageindex
 
       const pill = (v) => {
         if (v === true) return `<span class="pill ok">OK</span>`;
@@ -111,6 +138,58 @@
           await fetch("/api/ingestion/ingest/run", { method: "POST" });
         } finally {
           runBtn.disabled = false;
+        }
+      });
+
+      function openUpload(mode) {
+        uploadMode = mode;
+        uploadCard.style.display = "block";
+        modeLabel.textContent = mode;
+        fileInput.value = "";
+        if (mode === "pageindex") {
+          fileInput.accept = "application/pdf,.pdf";
+        } else {
+          fileInput.accept = ".md,.txt,text/markdown,text/plain";
+        }
+        statusEl.textContent = `Upload mode: ${mode}. Choose files and click Upload & Run.`;
+      }
+
+      vectorBtn.addEventListener("click", () => openUpload("vector"));
+      pageBtn.addEventListener("click", () => openUpload("pageindex"));
+      closeUploadBtn.addEventListener("click", () => {
+        uploadCard.style.display = "none";
+        statusEl.textContent = "Idle.";
+      });
+
+      uploadBtn.addEventListener("click", async () => {
+        const files = fileInput.files;
+        if (!files || files.length === 0) {
+          statusEl.textContent = "Please choose at least one file.";
+          return;
+        }
+
+        uploadBtn.disabled = true;
+        statusEl.textContent = `Uploading ${files.length} file(s) to ${uploadMode}...`;
+
+        const form = new FormData();
+        for (const f of files) form.append("files", f);
+
+        const url =
+          uploadMode === "pageindex"
+            ? "/api/ingestion/upload/pageindex"
+            : "/api/ingestion/upload/vector";
+
+        try {
+          const res = await fetch(url, { method: "POST", body: form });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.detail || "Upload failed");
+          hideResults = false;
+          statusEl.textContent = `Accepted: ${(data.doc_ids || []).join(", ") || "ok"}. Processing...`;
+          fileInput.value = "";
+        } catch (e) {
+          statusEl.textContent = `Upload failed: ${e.message || e}`;
+        } finally {
+          uploadBtn.disabled = false;
         }
       });
 

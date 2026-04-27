@@ -1,4 +1,4 @@
-from fastapi import APIRouter, BackgroundTasks, Depends, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Request, HTTPException
 from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.orm import Session
@@ -24,6 +24,8 @@ def dashboard(request: Request):
 # fully replaces the legacy CSV indexing service in this repo snapshot.
 @router.post("/run")
 async def run_ingestion(background_tasks: BackgroundTasks):
+    if ingestion_service._is_running:
+        raise HTTPException(status_code=409, detail="Ingestion already in progress. Wait for it to complete.")
     background_tasks.add_task(ingestion_service.run)
     return {"status": "processing", "message": "Processing started..."}
 
